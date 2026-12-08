@@ -1,8 +1,10 @@
+---
+
 name: CI - Validate Terraform
 
-on:
+'on':
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
 
 permissions:
   contents: read
@@ -18,47 +20,47 @@ jobs:
         shell: bash
 
     steps:
-    - name: Check out repository
-      uses: actions/checkout@v4
-      with:
-        persist-credentials: false
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-     # Install the version of Terraform CLI
-    - name: Setup Terraform
-      uses: hashicorp/setup-terraform@v3
-      with:
-        terraform_version: 1.17.2
+      # Install the version of Terraform CLI
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.2
 
-    # Initialize Terraform in the ./terraform directory without configuring a backend and without prompting for input
-    - name: Terraform Init
-      working-directory: ./terraform
-      run: terraform init -backend=false -input=false
+      # Initialize Terraform in the ./terraform directory without configuring a backend and without prompting for input
+      - name: Terraform Init
+        working-directory: ./terraform
+        run: terraform init -backend=false -input=false
 
-    # Checks that all Terraform configuration files adhere to a canonical format
-    - name: Terraform Format
-      working-directory: ./terraform
-      run: terraform fmt -check -recursive
+      # Checks that all Terraform configuration files adhere to a canonical format
+      - name: Terraform Format
+        working-directory: ./terraform
+        run: terraform fmt -check -recursive
 
-    # Validate Terraform
-    - name: Terraform Validate
-      working-directory: ./terraform
-      run: terraform validate
+      # Validate Terraform
+      - name: Terraform Validate
+        working-directory: ./terraform
+        run: terraform validate
 
-    - name: Set up TFLint
-      uses: terraform-linters/setup-tflint@v6
-      with:
-        tflint_version: 0.66.0
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@v6
+        with:
+          tflint_version: 0.66.0
 
-    - name: Run TFLint
-      working-directory: ./terraform
-      run: tflint --recursive
+      - name: Run TFLint
+        working-directory: ./terraform
+        run: tflint --recursive
 
-    - name: Run Checkov
-      uses: bridgecrewio/checkov-action@v12
-      continue-on-error: true
-      with:
-        directory: .
-        framework: terraform
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@v12
+        continue-on-error: true
+        with:
+          directory: .
+          framework: terraform
 
   terraform_plan:
     if: github.event.pull_request.head.repo.full_name == github.repository

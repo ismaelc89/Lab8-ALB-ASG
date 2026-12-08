@@ -1,13 +1,3 @@
-variable "vpc_id" {
-  description = "The ID of the VPC"
-  type        = string
-}
-
-variable "alb_sg_id" {
-  description = "The ID of the ALB security group"
-  type        = string
-}
-
 variable "ec2_sg_id" {
   description = "The ID of the EC2 security group"
   type        = string
