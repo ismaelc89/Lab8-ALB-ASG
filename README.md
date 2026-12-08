@@ -2,7 +2,7 @@
 
 This repository provisions a small AWS environment for a Python web application. Terraform creates the network, security groups, an Application Load Balancer (ALB), an EC2 Auto Scaling Group (ASG), and the IAM resources the EC2 instances use to register with AWS Systems Manager (SSM).
 
-The application is installed on each EC2 instance during launch using EC2 user data. GitHub Actions validates Terraform on pull requests and, for pull requests from this repository, creates a Terraform plan and posts it as a pull request comment using GitHub OIDC authentication to AWS.
+The application is installed on each EC2 instance during launch using EC2 user data. GitHub Actions validates Terraform on pull requests and, for pull requests from this repository, creates a Terraform plan and posts it as a pull request comment using GitHub OIDC authentication to AWS. A separate workflow can be started manually to apply Terraform changes from `main`.
 
 > This is a learning and assessment project. The current deployment uses HTTP and public subnets for both the ALB and EC2 instances. See [Security design and current limitations](#security-design-and-current-limitations) before adapting it for production.
 
@@ -49,8 +49,10 @@ flowchart TB
       IB -. instance profile / SSM .-> SSM
     end
 
-    GH[GitHub Actions pull request workflow] -->|OIDC / AssumeRoleWithWebIdentity| IAM[Terraform plan IAM role]
-    IAM -->|temporary credentials| AWS[AWS APIs and Terraform state]
+    GH[GitHub Actions] -->|OIDC for pull request plan| PLANROLE[Terraform plan IAM role]
+    GH -->|OIDC for manual apply from main| APPLYROLE[Terraform apply IAM role]
+    PLANROLE -->|temporary credentials| AWS[AWS APIs and Terraform state]
+    APPLYROLE -->|temporary credentials| AWS
 ```
 
 Terraform uses modules so the root configuration composes the networking, security group, IAM, ALB, and compute resources. The EC2 instances are placed in two public subnets and receive public IP addresses. The ALB distributes HTTP requests to healthy EC2 targets on port `8080`.
@@ -64,7 +66,8 @@ The ASG's desired capacity is `2`, with a minimum of `1` and maximum of `3`. It 
 ├── .github/
 │   ├── pull_request_template.md # Prompts and review checklist for new pull requests
 │   └── workflows/
-│       └── ci-validation.yaml   # Pull request validation and Terraform plan comment
+│       ├── ci-validation.yaml   # Pull request validation and Terraform plan comment
+│       └── terraform-apply.yaml # Manually triggered Terraform apply from main
 ├── app/
 │   ├── app.py                  # FastAPI demo application
 │   └── requirements.txt        # Python dependencies
@@ -188,7 +191,15 @@ The workflow in `.github/workflows/ci-validation.yaml` runs for pull requests ta
 
 OIDC avoids storing long-lived AWS access keys as GitHub secrets. The workflow can request an identity token because its plan job has `id-token: write`; AWS STS validates that token against the role's trust policy and returns temporary credentials. The IAM role's permissions determine what Terraform can do. The plan role is intended for planning and state locking, not for applying infrastructure.
 
-The AWS OIDC identity provider, role trust policy, and role permissions are configured in AWS outside this repository. The trust policy should restrict the accepted GitHub repository and event/ref. The workflow currently implements validation and pull request planning; **there is no GitHub Actions apply workflow or manual apply approval gate in this repository yet**. Deployments are applied manually using local AWS credentials.
+The AWS OIDC identity provider, role trust policies, and role permissions are configured in AWS outside this repository. The plan and apply workflows use separate IAM roles: the plan role is intended for planning and state locking, while the apply role can update the Terraform-managed resources and state. Each role should trust only the intended repository/ref. The plan workflow skips fork pull requests.
+
+## Manual CD workflow
+
+The `.github/workflows/terraform-apply.yaml` workflow uses GitHub's `workflow_dispatch` trigger. It does not apply automatically when code is pushed or merged. To deploy, a repository user with permission to run workflows opens **Actions**, selects **Terraform Apply - Manual**, chooses the `main` branch, checks the `confirm_apply` input, and selects **Run workflow**.
+
+The apply job runs only when the selected ref is `main` and `confirm_apply` is `true`. It checks out the repository, sets up Terraform `1.17.2`, uses GitHub OIDC to assume `GitHubActions-TerraformApply`, initializes the S3 backend, runs `terraform plan`, runs `terraform apply -auto-approve`, and prints the ALB URL. `-auto-approve` allows Terraform to run unattended on the GitHub runner; starting the workflow and checking the confirmation input are the manual controls in this version.
+
+There is no separate GitHub Environment reviewer approval step. The plan is printed in the workflow log, then `terraform apply` runs as a separate command and creates its own plan before applying. Therefore, the printed plan is informative; it is not a saved plan artifact that is guaranteed to be the exact plan applied. The workflow file must be merged to the repository's default branch before its manual **Run workflow** control is available there.
 
 New pull requests also use the template in `.github/pull_request_template.md`. It asks the author to summarize what changed and why, describe verification, and review the CI results, Terraform plan impact, and any Checkov findings. GitHub fills this template into the pull request description when a contributor opens a PR.
 
@@ -230,7 +241,7 @@ Current limitations to consider for a production design:
 - Both the ALB and EC2 instances use public subnets. EC2 instances have public IPs to allow outbound internet access without a NAT Gateway. Their security group restricts inbound app traffic to the ALB, but moving instances to private subnets and adding controlled egress would reduce their direct internet exposure.
 - The security group allows outbound HTTP/HTTPS to `0.0.0.0/0` to support package installation. Egress could be more tightly controlled in a hardened design.
 - Checkov is non-blocking in CI. Review its findings and decide which controls should become required checks.
-- There is no automated `terraform apply` job, GitHub Environment approval gate, Ansible configuration, WAF, database, or application secret-management component in the current version.
+- There is no separate GitHub Environment reviewer approval step, Ansible configuration, WAF, database, or application secret-management component in the current version.
 - The AMI lookup selects the most recent matching Amazon Linux 2023 image. Re-running a plan later may select a newer AMI.
 
 ## Cost notes
@@ -244,5 +255,5 @@ Use `terraform destroy` after the test and check the AWS Billing console for rem
 Possible extensions for the assessment include:
 
 - Add an HTTPS listener with an ACM certificate and a DNS name.
-- Add a dedicated GitHub Actions apply role, restricted trust policy, GitHub Environment with required reviewers, and an apply workflow triggered only after merge to `main`.
+- Consider adding a GitHub Environment approval gate if deployments later need a second reviewer, and make the apply workflow apply a saved plan artifact if the exact reviewed plan must be applied.
 - Add Ansible playbooks or another configuration-management step if the exercise requires separating infrastructure provisioning from application configuration.
