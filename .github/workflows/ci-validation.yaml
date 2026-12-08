@@ -1,0 +1,161 @@
+name: CI - Validate Terraform
+
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+
+    runs-on: ubuntu-latest
+
+    # Use the Bash shell regardless whether the GitHub Actions runner is ubuntu-latest, macos-latest, or windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - name: Check out repository
+      uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+     # Install the version of Terraform CLI
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: 1.17.2
+
+    # Initialize Terraform in the ./terraform directory without configuring a backend and without prompting for input
+    - name: Terraform Init
+      working-directory: ./terraform
+      run: terraform init -backend=false -input=false
+
+    # Checks that all Terraform configuration files adhere to a canonical format
+    - name: Terraform Format
+      working-directory: ./terraform
+      run: terraform fmt -check -recursive
+
+    # Validate Terraform
+    - name: Terraform Validate
+      working-directory: ./terraform
+      run: terraform validate
+
+    - name: Set up TFLint
+      uses: terraform-linters/setup-tflint@v6
+      with:
+        tflint_version: 0.66.0
+
+    - name: Run TFLint
+      working-directory: ./terraform
+      run: tflint --recursive
+
+    - name: Run Checkov
+      uses: bridgecrewio/checkov-action@v12
+      continue-on-error: true
+      with:
+        directory: .
+        framework: terraform
+
+  terraform_plan:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    needs: validate
+
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.2
+
+      - name: AWS OIDC credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::518808041266:role/GitHubActions-TerraformPlan
+          aws-region: us-east-1
+
+      - name: Terraform Init
+        working-directory: ./terraform
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: ./terraform
+        run: terraform plan -out=tfplan.binary -input=false -no-color
+
+      - name: Render Terraform Plan
+        working-directory: ./terraform
+        run: terraform show -no-color tfplan.binary > "$GITHUB_WORKSPACE/terraform-plan.txt"
+
+      - name: Comment Terraform Plan
+        uses: actions/github-script@v9.0.0
+        env:
+          PLAN_FILE: ${{ github.workspace }}/terraform-plan.txt
+        with:
+          script: |
+            const fs = require("fs");
+            const marker = "<!-- terraform-plan -->";
+            let plan = fs.readFileSync(process.env.PLAN_FILE, "utf8");
+
+            // Escape HTML so plan text is displayed literally in the comment.
+            plan = plan
+              .replace(/&/g, "&amp;")
+              .replace(/</g, "&lt;")
+              .replace(/>/g, "&gt;");
+
+            // Keep the comment under GitHub's size limit.
+            const maxLength = 50000;
+            const truncated = plan.length > maxLength;
+            if (truncated) {
+              plan = plan.slice(0, maxLength);
+            }
+
+            const body = [
+              marker,
+              "<details>",
+              "<summary>Terraform plan</summary>",
+              "",
+              "<pre>",
+              plan,
+              truncated ? "\n\n[Plan output truncated]" : "",
+              "</pre>",
+              "</details>"
+            ].join("\n");
+
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(
+              github.rest.issues.listComments,
+              { owner, repo, issue_number, per_page: 100 }
+            );
+            const existing = comments.find(comment =>
+              comment.body?.includes(marker)
+            );
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body
+              });
+            }
