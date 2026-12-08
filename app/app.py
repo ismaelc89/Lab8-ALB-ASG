@@ -32,9 +32,9 @@ def health():
 
 @app.get("/", response_class=HTMLResponse)
 def index():
-  instance_id = escape(_metadata("instance-id"))
-  private_ip = escape(_metadata("local-ipv4"))
-  az = escape(_metadata("placement/availability-zone"))
+    instance_id = escape(_metadata("instance-id"))
+    private_ip = escape(_metadata("local-ipv4"))
+    az = escape(_metadata("placement/availability-zone"))
 
     return f"""<!DOCTYPE html>
 <html lang="en">
