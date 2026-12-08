@@ -35,7 +35,7 @@ jobs:
                   terraform_version: 1.17.2
 
             - name: AWS OIDC credentials
-              uses: aws-actions/configure-aws-credentials@v3
+              uses: aws-actions/configure-aws-credentials@vv6.3.2
               with:
                   role-to-assume: arn:aws:iam::518808041266:role/GitHubActions-TerraformApply
                   aws-region: us-east-1
