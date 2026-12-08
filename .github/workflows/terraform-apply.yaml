@@ -1,0 +1,57 @@
+---
+
+name: Terraform Apply - Manual
+
+'on':
+    workflow_dispatch:
+        inputs:
+            confirm_apply:
+                description: "Confirm that you want to apply Terraform changes to AWS"
+                required: true
+                default: false
+                type: boolean
+
+permissions:
+    contents: read
+
+jobs:
+    terraform_apply:
+        if: github.ref == 'refs/heads/main' && inputs.confirm_apply
+        runs-on: ubuntu-latest
+
+        permissions:
+            contents: read
+            id-token: write
+
+        steps:
+            - name: Check out repository
+              uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: 1.17.2
+
+            - name: AWS OIDC credentials
+              uses: aws-actions/configure-aws-credentials@v3
+              with:
+                  role-to-assume: arn:aws:iam::518808041266:role/GitHubActions-TerraformApply
+                  aws-region: us-east-1
+
+            - name: Initialize Terraform
+              working-directory: ./terraform
+              run: terraform init -input=false
+
+            - name: Create Terraform plan
+              working-directory: ./terraform
+              run: terraform plan -input=false -no-color
+
+            - name: Apply Terraform
+              working-directory: ./terraform
+              run: terraform apply -input=false -auto-approve
+
+            - name: Show ALB URL
+              working-directory: ./terraform
+              run: echo "http://$(terraform output -raw alb_dns_name)"
