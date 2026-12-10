@@ -2,11 +2,13 @@
 
 name: CI - Validate Terraform
 
+# Validate pull requests targeting main; the plan job below also previews AWS changes.
 'on':
   pull_request:
     branches: ["main"]
 
 permissions:
+  # The validation job only needs to read the repository contents.
   contents: read
 
 jobs:
@@ -20,41 +22,45 @@ jobs:
         shell: bash
 
     steps:
+      # Check out source without leaving the GitHub token configured in git.
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # Install the version of Terraform CLI
+      # Pin the Terraform CLI so local and CI validation use a known version.
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.17.2
 
-      # Initialize Terraform in the ./terraform directory without configuring a backend and without prompting for input
+      # Initialize providers/modules for static checks without accessing the remote state backend.
       - name: Terraform Init
         working-directory: ./terraform
         run: terraform init -backend=false -input=false
 
-      # Checks that all Terraform configuration files adhere to a canonical format
+      # Fail if Terraform formatting differs from the canonical format.
       - name: Terraform Format
         working-directory: ./terraform
         run: terraform fmt -check -recursive
 
-      # Validate Terraform
+      # Check configuration structure and provider argument types without creating resources.
       - name: Terraform Validate
         working-directory: ./terraform
         run: terraform validate
 
+      # Install the pinned Terraform linter version used by this workflow.
       - name: Set up TFLint
         uses: terraform-linters/setup-tflint@v6
         with:
           tflint_version: 0.66.0
 
+      # Find Terraform-specific errors and recommendations across the modules.
       - name: Run TFLint
         working-directory: ./terraform
         run: tflint --recursive
 
+      # Report security and compliance findings; continue-on-error keeps this scan advisory for now.
       - name: Run Checkov
         uses: bridgecrewio/checkov-action@v12
         continue-on-error: true
@@ -63,44 +69,53 @@ jobs:
           framework: terraform
 
   terraform_plan:
+    # Fork PRs do not receive AWS credentials or permission to write PR comments.
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     needs: validate
 
     permissions:
+      # Read source, request an OIDC token from GitHub, and update the PR plan comment.
       contents: read
       pull-requests: write
       id-token: write
 
     steps:
+      # Check out PR code without persisting a GitHub token in the runner's git config.
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           persist-credentials: false
 
+      # Use the same pinned Terraform CLI version as the validation job.
       - name: Setup Terraform
         uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.17.2
 
+      # Exchange a GitHub OIDC token for temporary credentials scoped by the AWS role.
       - name: AWS OIDC credentials
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: arn:aws:iam::518808041266:role/GitHubActions-TerraformPlan
           aws-region: us-east-1
 
+      # Configure the S3 backend so the plan uses the shared current state and lock file.
       - name: Terraform Init
         working-directory: ./terraform
         run: terraform init
 
+      # Save the plan once so the rendered PR comment represents the plan Terraform created.
       - name: Terraform Plan
         working-directory: ./terraform
         run: terraform plan -out=tfplan.binary -input=false -no-color
 
+      # Convert the binary plan to readable text for the pull request comment.
       - name: Render Terraform Plan
         working-directory: ./terraform
         run: terraform show -no-color tfplan.binary > "$GITHUB_WORKSPACE/terraform-plan.txt"
 
+      # Create or update one comment so each new commit replaces the previous plan output.
       - name: Comment Terraform Plan
         uses: actions/github-script@v9.0.0
         env:

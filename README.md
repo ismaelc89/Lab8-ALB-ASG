@@ -15,6 +15,7 @@ The application is installed on each EC2 instance during launch using EC2 user d
 - [Prerequisites](#prerequisites)
 - [Deploy manually](#deploy-manually)
 - [Test the deployment](#test-the-deployment)
+- [Manage EC2 instances with Systems Manager](#manage-ec2-instances-with-systems-manager)
 - [Destroy the test infrastructure](#destroy-the-test-infrastructure)
 - [Pull request CI and AWS authentication](#pull-request-ci-and-aws-authentication)
 - [Run checks locally](#run-checks-locally)
@@ -167,6 +168,87 @@ curl --fail http://<alb-dns-name>/health
 ```
 
 Refresh the home page or repeat the request to observe responses from different instances. Because the ALB chooses a healthy target for each request, a particular refresh is not guaranteed to switch instances. The page's instance ID and Availability Zone make the responding target visible.
+
+## Manage EC2 instances with Systems Manager
+
+The EC2 instances are configured for AWS Systems Manager Session Manager, so you can open a shell without allowing inbound SSH. For this to work, three pieces must line up:
+
+1. The EC2 IAM role trusts the EC2 service (`ec2.amazonaws.com`).
+2. The role has `AmazonSSMManagedInstanceCore`, and the launch template attaches its instance profile to EC2.
+3. The SSM Agent runs on the instance and can reach Systems Manager over outbound HTTPS (port `443`). The public subnet's internet route and the EC2 security group's HTTPS egress provide this connectivity in this lab.
+
+Amazon Linux 2023 AMIs generally include the SSM Agent. The `AmazonSSMManagedInstanceCore` policy grants the Agent its core Systems Manager permissions; it does not grant your local AWS user or role permission to start a session. [AWS managed SSM policies](https://docs.aws.amazon.com/systems-manager/latest/userguide/security-iam-awsmanpol.html) · [SSM Agent preinstalled AMIs](https://docs.aws.amazon.com/systems-manager/latest/userguide/ami-preinstalled-agent.html)
+
+### Verify the role and instance profile
+
+Use the AWS CLI with credentials for an identity that can read IAM configuration:
+
+```bash
+aws iam get-role \
+  --role-name lab8-ec2-ssm-role \
+  --query 'Role.AssumeRolePolicyDocument' \
+  --output json
+
+aws iam list-attached-role-policies \
+  --role-name lab8-ec2-ssm-role \
+  --query 'AttachedPolicies[].{Name:PolicyName,Arn:PolicyArn}' \
+  --output table
+
+aws iam get-instance-profile \
+  --instance-profile-name lab8-ec2-ssm-profile \
+  --query 'InstanceProfile.{Name:InstanceProfileName,Roles:Roles[].RoleName}' \
+  --output json
+```
+
+Confirm that the role trust policy names `ec2.amazonaws.com`, the attached policy list includes `AmazonSSMManagedInstanceCore`, and the instance profile contains `lab8-ec2-ssm-role`.
+
+### Verify that EC2 has the profile
+
+The ASG propagates the `Environment=lab8` tag to its instances, so you can find the running nodes and their attached profiles with:
+
+```bash
+aws ec2 describe-instances \
+  --region us-east-1 \
+  --filters "Name=tag:Environment,Values=lab8" "Name=instance-state-name,Values=running" \
+  --query 'Reservations[].Instances[].{InstanceId:InstanceId,AZ:Placement.AvailabilityZone,Profile:IamInstanceProfile.Arn}' \
+  --output table
+```
+
+Each running instance should show an instance profile ARN ending in `lab8-ec2-ssm-profile`.
+
+### Check managed-node status
+
+```bash
+aws ssm describe-instance-information \
+  --region us-east-1 \
+  --query 'InstanceInformationList[].{InstanceId:InstanceId,Status:PingStatus,Platform:PlatformName,Agent:AgentVersion}' \
+  --output table
+```
+
+The project's instance IDs should appear with `Status` equal to `Online`. It can take a few minutes after launch for an instance to register. The Systems Manager API reports managed-node status and Agent information. [DescribeInstanceInformation API](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DescribeInstanceInformation.html)
+
+If the command returns `AccessDenied`, the identity running the CLI may lack permission to call `ssm:DescribeInstanceInformation`; that is separate from the EC2 instance role. If the instance is missing or offline, check the instance profile, SSM Agent status, outbound HTTPS on port `443`, and the subnet's internet route. The Agent initiates its connection, so Session Manager does not require an inbound SSH rule. [SSM connectivity troubleshooting](https://docs.aws.amazon.com/systems-manager/latest/userguide/troubleshooting-ssm-agent.html)
+
+### Start a Session Manager session
+
+First, get an instance ID from the EC2 command above, then start a shell:
+
+```bash
+aws ssm start-session \
+  --target i-0123456789abcdef0 \
+  --region us-east-1
+```
+
+Replace the example ID with one of your running instance IDs. The AWS identity used for this command needs permission to start a session. The AWS CLI also requires the Session Manager plugin on your local computer; check it with `session-manager-plugin --version`, or use the AWS console's Systems Manager managed-node session option. [Start a session](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html) · [Install the Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
+
+Inside the session, verify that the app service is running and answers its local health check:
+
+```bash
+sudo systemctl is-active kronia
+curl --fail http://localhost:8080/health
+```
+
+Expected results are `active` and a response similar to `{"status":"ok"}`. Type `exit` to end the session.
 
 ## Destroy the test infrastructure
 
