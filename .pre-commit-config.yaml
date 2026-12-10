@@ -26,3 +26,9 @@ repos:
         files: ^terraform/.*\.tf$     # <--- Targets only files inside ./terraform/
       - id: terraform_tflint             # Catches possible errors, deprecated syntax, and best practice violations
         files: ^terraform/.*\.tf$    # <--- Targets only files inside ./terraform/
+  # Ansible-specific checks for the Packer image configuration
+  - repo: https://github.com/ansible/ansible-lint
+    rev: v26.11.0
+    hooks:
+      - id: ansible-lint
+        files: ^packer/ansible/

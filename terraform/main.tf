@@ -17,6 +17,7 @@ module "compute" {
   ec2_sg_id                 = module.security_group.ec2_sg_id
   iam_instance_profile_name = module.iam.iam_profile_name
   target_group_arn          = module.alb.target_group_arn
+  ami_id                    = var.app_ami_id
 }
 
 # The instance profile lets EC2 assume the role that grants Systems Manager access.
