@@ -2,56 +2,68 @@
 
 name: Terraform Apply - Manual
 
+# This workflow has no push or pull_request trigger; a user starts it from the Actions page.
 'on':
     workflow_dispatch:
         inputs:
             confirm_apply:
                 description: "Confirm that you want to apply Terraform changes to AWS"
                 required: true
+                # Default to false so starting the workflow without checking the box cannot apply changes.
                 default: false
                 type: boolean
 
 permissions:
+    # The workflow needs repository read access; AWS OIDC is granted only to the apply job.
     contents: read
 
 jobs:
     terraform_apply:
+        # Apply only from main and only after the user checks the explicit confirmation input.
         if: github.ref == 'refs/heads/main' && inputs.confirm_apply
         runs-on: ubuntu-latest
 
         permissions:
+            # The job needs source read access and permission to request a GitHub OIDC token.
             contents: read
             id-token: write
 
         steps:
+            # Check out the selected main-branch commit without persisting a GitHub token.
             - name: Check out repository
               uses: actions/checkout@v4
               with:
                   persist-credentials: false
 
+            # Match the CLI version used by the pull-request validation and planning workflow.
             - name: Setup Terraform
               uses: hashicorp/setup-terraform@v3
               with:
                   terraform_version: 1.17.2
 
+            # Get short-lived AWS credentials by assuming the dedicated Terraform apply role.
             - name: AWS OIDC credentials
               uses: aws-actions/configure-aws-credentials@v6.3.2
               with:
                   role-to-assume: arn:aws:iam::518808041266:role/GitHubActions-TerraformApply
                   aws-region: us-east-1
 
+            # Load the same remote state used by pull-request plans and local Terraform runs.
             - name: Initialize Terraform
               working-directory: ./terraform
               run: terraform init -input=false
 
+            # Print a preview in the log; the following apply command calculates a fresh plan.
             - name: Create Terraform plan
               working-directory: ./terraform
               run: terraform plan -input=false -no-color
 
+            # GitHub runners cannot answer Terraform's interactive prompt; dispatch and checkbox are the manual controls.
             - name: Apply Terraform
               working-directory: ./terraform
               run: terraform apply -input=false -auto-approve
 
+            # Print the app's public entry point after a successful apply.
             - name: Show ALB URL
               working-directory: ./terraform
               run: echo "http://$(terraform output -raw alb_dns_name)"
