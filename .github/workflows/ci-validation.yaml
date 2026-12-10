@@ -84,6 +84,8 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     needs: validate
+    env:
+      TF_VAR_app_ami_id: ${{ vars.APP_AMI_ID }}
 
     permissions:
       # Read source, request an OIDC token from GitHub, and update the PR plan comment.
