@@ -1,0 +1,14 @@
+[Unit]
+Description=Python demo app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ webapp_user }}
+Group={{ webapp_group }}
+WorkingDirectory={{ webapp_dir }}
+ExecStart={{ webapp_dir }}/venv/bin/uvicorn app:app --host 0.0.0.0 --port {{ webapp_port }}
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

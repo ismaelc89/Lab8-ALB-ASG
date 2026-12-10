@@ -28,3 +28,8 @@ variable "target_group_arn" {
   description = "The ARN of the target group"
   type        = string
 }
+
+variable "ami_id" {
+  description = "The AMI ID"
+  type        = string
+}

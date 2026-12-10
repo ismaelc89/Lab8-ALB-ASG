@@ -1,0 +1,6 @@
+---
+- name: Configure the Python Web application image
+  hosts: all
+  become: true
+  roles:
+    - webapp

@@ -3,7 +3,7 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from html import escape
 
-app = FastAPI(title="Kronia Demo App")
+app = FastAPI(title="Python Demo App")
 
 
 def _metadata(path: str) -> str:
@@ -40,7 +40,7 @@ def index():
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>Kronia App</title>
+  <title>Python Demo App</title>
   <style>
     body  {{ font-family: sans-serif; max-width: 600px; margin: 80px auto; color: #222; }}
     h1    {{ color: #d35400; }}
@@ -51,7 +51,7 @@ def index():
   </style>
 </head>
 <body>
-  <h1>Kronia — Cloud Engineer Exercise</h1>
+  <h1>Python App — Cloud Engineer Exercise</h1>
   <p>Application is running. Each refresh may hit a different instance.</p>
 
   <table>

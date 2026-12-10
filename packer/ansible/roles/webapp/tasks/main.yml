@@ -1,0 +1,101 @@
+---
+- name: Update packages available in this Amazon Linux release
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    update_only: true
+    update_cache: true
+
+- name: Install Python and pip
+  ansible.builtin.package:
+    name: "{{ webapp_python_packages }}"
+    state: present
+
+- name: Create the application group
+  ansible.builtin.group:
+    name: "{{ webapp_group }}"
+    system: true
+    state: present
+
+- name: Create the non-login application user
+  ansible.builtin.user:
+    name: "{{ webapp_user }}"
+    group: "{{ webapp_group }}"
+    home: "{{ webapp_dir }}"
+    shell: /sbin/nologin
+    system: true
+    create_home: false
+    state: present
+
+- name: Create the application directory
+  ansible.builtin.file:
+    path: "{{ webapp_dir }}"
+    state: directory
+    owner: "{{ webapp_user }}"
+    group: "{{ webapp_group }}"
+    mode: '0755'
+
+- name: Copy the application code to the instance
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../app/app.py"
+    dest: "{{ webapp_dir }}/app.py"
+    owner: "{{ webapp_user }}"
+    group: "{{ webapp_group }}"
+    mode: '0644'
+  notify: Restart Webapp
+
+- name: Copy the pinned Python dependencies to the instance
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../app/requirements.txt"
+    dest: "{{ webapp_dir }}/requirements.txt"
+    owner: "{{ webapp_user }}"
+    group: "{{ webapp_group }}"
+    mode: '0644'
+  notify: Restart Webapp
+
+- name: Create a python virtual environment for the application
+  ansible.builtin.command:
+    cmd: python3 -m venv "{{ webapp_dir }}/venv"
+    creates: "{{ webapp_dir }}/venv/bin/activate"
+
+- name: Install the pinned Python dependencies in the virtual environment
+  ansible.builtin.pip:
+    requirements: "{{ webapp_dir }}/requirements.txt"
+    executable: "{{ webapp_dir }}/venv/bin/pip"
+  notify: Restart Webapp
+
+- name: Ensures app user owns the virtual environment directory
+  ansible.builtin.file:
+    path: "{{ webapp_dir }}/venv"
+    state: directory
+    owner: "{{ webapp_user }}"
+    group: "{{ webapp_group }}"
+    recurse: true
+
+- name: Install the systemd service definition
+  ansible.builtin.template:
+    src: webapp.service.j2
+    dest: /etc/systemd/system/webapp.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart Webapp
+
+- name: Enable and start webapp
+  ansible.builtin.systemd_service:
+    name: webapp
+    daemon_reload: true
+    enabled: true
+    state: started
+
+- name: Run pending service restart before checking health
+  ansible.builtin.meta: flush_handlers
+
+- name: Check the application health endpoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ webapp_port }}/health"
+    status_code: 200
+  register: webapp_health_check
+  until: webapp_health_check.status == 200
+  retries: 10
+  delay: 3

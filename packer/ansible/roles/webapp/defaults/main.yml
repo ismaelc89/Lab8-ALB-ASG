@@ -1,0 +1,9 @@
+---
+
+webapp_user: webapp
+webapp_group: webapp
+webapp_dir: /opt/app
+webapp_port: 8080
+webapp_python_packages:
+  - python3
+  - python3-pip
