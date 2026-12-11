@@ -1,8 +1,8 @@
-# Lab 8: AWS Application Load Balancer and Auto Scaling Group
+# Lab 8: AWS ALB, Auto Scaling, Packer, and Ansible
 
-This repository provisions a small AWS environment for a Python web application. Terraform creates the network, security groups, an Application Load Balancer (ALB), an EC2 Auto Scaling Group (ASG), and the IAM resources the EC2 instances use to register with AWS Systems Manager (SSM).
+This repository builds and deploys a small Python web application on AWS. Terraform provisions the application infrastructure, Packer creates a reusable Amazon Machine Image (AMI), and Ansible configures the application inside that image.
 
-The application is installed on each EC2 instance during launch using EC2 user data. GitHub Actions validates Terraform on pull requests and, for pull requests from this repository, creates a Terraform plan and posts it as a pull request comment using GitHub OIDC authentication to AWS. A separate workflow can be started manually to apply Terraform changes from `main`.
+GitHub Actions validates pull requests, runs Terraform and Ansible checks, and posts a Terraform plan comment for same-repository pull requests. A separate workflow can be started manually to apply Terraform changes from `main`. GitHub authenticates to AWS with OIDC instead of stored AWS access keys.
 
 > This is a learning and assessment project. The current deployment uses HTTP and public subnets for both the ALB and EC2 instances. See [Security design and current limitations](#security-design-and-current-limitations) before adapting it for production.
 
@@ -11,13 +11,15 @@ The application is installed on each EC2 instance during launch using EC2 user d
 - [Architecture](#architecture)
 - [Repository layout](#repository-layout)
 - [AWS resources](#aws-resources)
-- [Application behavior](#application-behavior)
+- [Application and image](#application-and-image)
 - [Prerequisites](#prerequisites)
-- [Deploy manually](#deploy-manually)
+- [Build the AMI with Packer and Ansible](#build-the-ami-with-packer-and-ansible)
+- [Deploy the application infrastructure](#deploy-the-application-infrastructure)
 - [Test the deployment](#test-the-deployment)
 - [Manage EC2 instances with Systems Manager](#manage-ec2-instances-with-systems-manager)
-- [Destroy the test infrastructure](#destroy-the-test-infrastructure)
+- [Destroy test infrastructure](#destroy-test-infrastructure)
 - [Pull request CI and AWS authentication](#pull-request-ci-and-aws-authentication)
+- [Manual CD workflow](#manual-cd-workflow)
 - [Run checks locally](#run-checks-locally)
 - [Security design and current limitations](#security-design-and-current-limitations)
 - [Cost notes](#cost-notes)
@@ -50,84 +52,154 @@ flowchart TB
       IB -. instance profile / SSM .-> SSM
     end
 
-    GH[GitHub Actions] -->|OIDC for pull request plan| PLANROLE[Terraform plan IAM role]
-    GH -->|OIDC for manual apply from main| APPLYROLE[Terraform apply IAM role]
-    PLANROLE -->|temporary credentials| AWS[AWS APIs and Terraform state]
-    APPLYROLE -->|temporary credentials| AWS
+    SRC[Amazon Linux 2023 base AMI] -->|Packer builder| BUILDER[Temporary EC2 builder]
+    PLAY[Ansible webapp role] -->|installs app and service| BUILDER
+    BUILDER -->|creates reusable image| AMI[Custom application AMI]
+    AMI -->|app_ami_id| LT[Terraform launch template]
+    LT --> ASG
+
+    GH[GitHub Actions] -->|OIDC for PR plan| PLANROLE[Terraform plan role]
+    GH -->|OIDC for manual apply| APPLYROLE[Terraform apply role]
+    PLANROLE --> AWS[AWS APIs and Terraform state]
+    APPLYROLE --> AWS
 ```
 
-Terraform uses modules so the root configuration composes the networking, security group, IAM, ALB, and compute resources. The EC2 instances are placed in two public subnets and receive public IP addresses. The ALB distributes HTTP requests to healthy EC2 targets on port `8080`.
+Terraform separates the application resources from the temporary Packer build prerequisites into two root configurations and two S3 state keys. The main Terraform root composes the VPC/networking, security groups, IAM, ALB, and compute modules. The Packer Terraform root creates a temporary public subnet and builder instance profile. The builder is temporary; Packer saves the configured machine as an AMI backed by EBS snapshots.
 
-The ASG's desired capacity is `2`, with a minimum of `1` and maximum of `3`. It can launch instances in either subnet/AZ. The demo page displays each responding instance's ID, private IP, and Availability Zone, making it easy to observe requests reaching different instances.
+The main deployment uses two public subnets in separate Availability Zones. The ALB sends HTTP requests to healthy EC2 instances on port `8080`. The Auto Scaling Group has desired capacity `2`, a minimum of `1`, and a maximum of `3`. The page displays the responding instance ID, private IP, and Availability Zone.
 
 ## Repository layout
 
 ```text
 .
 ├── .github/
-│   ├── pull_request_template.md # Prompts and review checklist for new pull requests
+│   ├── pull_request_template.md  # Questions and review checklist for pull requests
 │   └── workflows/
-│       ├── ci-validation.yaml   # Pull request validation and Terraform plan comment
-│       └── terraform-apply.yaml # Manually triggered Terraform apply from main
+│       ├── ci-validation.yaml    # PR checks and Terraform plan comment
+│       └── terraform-apply.yaml  # Manually triggered Terraform apply from main
 ├── app/
-│   ├── app.py                  # FastAPI demo application
-│   └── requirements.txt        # Python dependencies
+│   ├── app.py                   # FastAPI demo application
+│   └── requirements.txt         # Pinned Python dependencies
+├── packer/
+│   ├── amazon-linux-smoke.pkr.hcl # Packer AMI build template
+│   └── ansible/
+│       ├── site.yml             # Ansible entry playbook
+│       └── roles/webapp/        # Application configuration role
 └── terraform/
-    ├── main.tf                 # Composes the Terraform modules
-    ├── provider.tf             # Terraform/provider versions and S3 backend
-    ├── outputs.tf              # Root outputs, including the ALB DNS name
+    ├── main.tf                  # Main application root module
+    ├── provider.tf              # AWS provider and application S3 backend
+    ├── variables.tf             # Required custom AMI ID input
+    ├── outputs.tf               # ALB DNS output
+    ├── packer-infra/            # Separate Terraform root/state for Packer prerequisites
     └── modules/
-        ├── alb/                # ALB, listener, target group, health check
-        ├── compute/            # Launch template, AMI lookup, ASG, user data
-        ├── iam/                # EC2 SSM role and instance profile
-        ├── networking/         # VPC, public subnets, internet gateway, routes
-        └── security_group/     # ALB and EC2 traffic rules
+        ├── alb/                 # ALB, listener, target group, health check
+        ├── compute/             # Launch template and Auto Scaling Group
+        ├── iam/                 # EC2 SSM role and instance profile
+        ├── networking/          # VPC, public subnets, gateway, routes
+        └── security_group/      # ALB and EC2 traffic rules
 ```
 
 ## AWS resources
 
-Terraform provisions the following application infrastructure in `us-east-1`:
+The main Terraform root provisions these resources in `us-east-1`:
 
 | Component | Purpose |
 | --- | --- |
-| VPC (`10.0.0.0/16`) | Isolated network for the application resources. |
-| Two public subnets (`10.0.1.0/24`, `10.0.2.0/24`) | Place the ALB and ASG instances in separate Availability Zones where the selected instance type is offered. |
-| Internet gateway and public route table | Provide internet routing for the public subnets, including outbound access used during instance setup. |
-| ALB security group | Accepts inbound HTTP on port `80`; sends application traffic to the EC2 security group on port `8080`. |
-| EC2 security group | Accepts port `8080` only from the ALB security group. Allows outbound HTTP/HTTPS for package installation and instance connectivity. No inbound SSH rule is configured. |
-| Application Load Balancer | Public entry point; listens on HTTP port `80` and forwards requests to healthy targets. |
-| Target group | Registers ASG instances on HTTP port `8080`; checks `GET /health`. |
-| Launch template | Uses the latest matching Amazon Linux 2023 x86_64 AMI, `t3.micro` by default, requires IMDSv2, attaches the SSM instance profile, and runs the application setup script. |
-| Auto Scaling Group | Maintains the configured EC2 capacity across the two public subnets and attaches instances to the ALB target group. |
-| EC2 IAM role and instance profile | Allows EC2 to assume the role and use `AmazonSSMManagedInstanceCore` for Systems Manager management. |
+| VPC (`10.0.0.0/16`) | Network boundary for the application. |
+| Two public subnets (`10.0.1.0/24`, `10.0.2.0/24`) | Place the ALB and ASG instances in separate AZs that offer `t3.micro`. |
+| Internet gateway and public route table | Route public subnet traffic to the internet, including outbound package downloads. |
+| ALB security group | Accept HTTP on port `80` and send application traffic to the EC2 security group on port `8080`. |
+| EC2 security group | Accept port `8080` only from the ALB security group. Allows outbound HTTP/HTTPS; has no inbound SSH rule. |
+| Application Load Balancer | Public HTTP entry point that forwards requests to healthy targets. |
+| Target group | Registers ASG instances on HTTP port `8080` and checks `GET /health`. |
+| Launch template | Starts the custom AMI specified by `app_ami_id`, uses `t3.micro` by default, requires IMDSv2, and attaches the EC2 SSM instance profile. |
+| Auto Scaling Group | Maintains configured EC2 capacity across the two public subnets and registers instances with the target group. |
+| EC2 IAM role and instance profile | Gives the application instances `AmazonSSMManagedInstanceCore` permissions through an instance profile. |
 
-The root Terraform configuration exports `alb_dns_name`. The S3 backend is configured separately from the application resources and must already exist before Terraform can initialize it. State locking uses the S3 lock file (`use_lockfile = true`).
+The root configuration exports `alb_dns_name`. The S3 state bucket must exist before either Terraform root can initialize. The application and Packer infrastructure have separate backend keys, and both use S3 lock files (`use_lockfile = true`).
 
-## Application behavior
+## Application and image
 
-The app is a FastAPI service served by Uvicorn:
+The application is a FastAPI service served by Uvicorn:
 
-- `GET /` returns the demo page with the instance ID, private IP, Availability Zone, and application port.
-- `GET /health` returns a small health response and is used by the ALB target group's health check.
+- `GET /` returns a demo page with the instance ID, private IP, and Availability Zone. The app requests EC2 metadata using IMDSv2.
+- `GET /health` returns `{"status":"ok"}` and is used for the ALB target group's health check.
 
-At instance launch, EC2 user data updates Amazon Linux packages, installs Python, creates a system account named `kronia`, copies the app and requirements into `/opt/app`, creates a Python virtual environment, installs the pinned Python packages, and starts the `kronia` systemd service. The service listens on `0.0.0.0:8080`.
+Ansible configures the image with a generic Linux user/group and systemd service named `webapp`. It updates Amazon Linux packages, installs Python, copies the application into `/opt/app`, creates a virtual environment, installs the pinned requirements, installs the systemd unit, starts the service, and checks the local health endpoint. The service listens on `0.0.0.0:8080`.
 
+This means the main Terraform launch template does not install Python or copy the app during every EC2 launch. Those setup steps are baked into the AMI. New ASG instances start from that preconfigured image, which shortens launch time and makes the instance configuration repeatable.
 
 ## Prerequisites
 
-- An AWS account and credentials configured locally through an AWS CLI profile or another supported AWS credential provider. Do not put access keys in Terraform files.
-- Permissions to create the Terraform resources in `us-east-1` and access the Terraform state bucket.
+- An AWS account and AWS CLI credentials configured locally. Do not put AWS access keys in Terraform files or GitHub secrets.
+- Permissions to create the lab's IAM, EC2, VPC, ELB, and Auto Scaling resources in `us-east-1`, and to access the S3 state bucket.
 - Terraform CLI `1.17.2` (the version used by GitHub Actions).
-- The pre-existing S3 bucket configured in `terraform/provider.tf`. Update the backend bucket/key/region to match your own backend before initializing if needed.
-- Internet access from the EC2 instances during boot so they can install OS packages and Python requirements.
+- Packer CLI (the build was created with Packer `1.16.3`).
+- Ansible and `ansible-lint` for local image provisioning and checks.
+- AWS CLI Session Manager plugin; Packer connects to its temporary builder through Systems Manager.
+- The pre-existing S3 backend bucket configured in both `terraform/provider.tf` and `terraform/packer-infra/provider.tf`. Change bucket/key settings for your own account before using this repository.
 
-The GitHub Actions AWS role and OIDC provider are AWS account setup items; they are not created by this Terraform configuration. See [Pull request CI and AWS authentication](#pull-request-ci-and-aws-authentication).
+The GitHub Actions OIDC provider and plan/apply IAM roles are account setup items; this repository does not create them.
 
-## Deploy manually
+## Build the AMI with Packer and Ansible
 
-Run these commands from the repository root. Terraform uses the configured remote S3 backend and your currently selected local AWS credentials/profile.
+Packer and Ansible have different responsibilities: Packer launches a temporary builder and captures its configured EBS volume as an AMI; Ansible installs and configures the software inside that builder. Packer runs the Ansible playbook as a provisioner, so you do not need to SSH into the temporary instance yourself.
+
+### 1. Create temporary Packer prerequisites
+
+From the repository root, initialize and inspect the separate Packer Terraform root:
 
 ```bash
+terraform -chdir=terraform/packer-infra init
+terraform -chdir=terraform/packer-infra plan
+terraform -chdir=terraform/packer-infra apply
+```
+
+This root uses a different S3 state key from the application root. It creates the network and the IAM instance profile that let Packer's temporary builder register with SSM. Retrieve the values Packer needs:
+
+```bash
+terraform -chdir=terraform/packer-infra output -raw packer_subnet_id
+terraform -chdir=terraform/packer-infra output -raw packer_iam_profile_name
+```
+
+### 2. Validate and build the image
+
+Run from the `packer` directory. The output commands below read the subnet and profile from the Packer Terraform state:
+
+```bash
+cd packer
+packer init .
+packer fmt -check .
+packer validate \
+  -var "build_subnet_id=$(terraform -chdir=../terraform/packer-infra output -raw packer_subnet_id)" \
+  -var "iam_instance_profile_name=$(terraform -chdir=../terraform/packer-infra output -raw packer_iam_profile_name)" \
+  .
+packer build \
+  -var "build_subnet_id=$(terraform -chdir=../terraform/packer-infra output -raw packer_subnet_id)" \
+  -var "iam_instance_profile_name=$(terraform -chdir=../terraform/packer-infra output -raw packer_iam_profile_name)" \
+  .
+```
+
+Packer selects the latest matching Amazon Linux 2023 x86_64 base AMI, launches a temporary `t3.micro` builder, and uses the Ansible role at `packer/ansible/roles/webapp` to configure it. After provisioning succeeds, Packer creates an AMI and terminates the temporary builder. Record the resulting `ami-...` ID from the build output.
+
+The build needs local AWS credentials, the Session Manager plugin, Packer's Amazon and Ansible plugins, and Ansible installed on the machine running Packer. The builder profile is temporary build access; it is separate from the SSM profile attached to application instances.
+
+### 3. Clean up the temporary builder infrastructure
+
+After Packer has created the AMI, the subnet and builder IAM role/profile are no longer needed. Remove only the Packer prerequisite resources:
+
+```bash
+terraform -chdir=terraform/packer-infra destroy
+```
+
+The AMI remains available after those resources are destroyed. Its EBS snapshots also remain and can incur storage charges until you deregister the AMI and remove its snapshots.
+
+## Deploy the application infrastructure
+
+The application root requires the custom AMI ID as `app_ami_id`. Export the ID returned by Packer before planning or applying locally:
+
+```bash
+export TF_VAR_app_ami_id=ami-0123456789abcdef0
 terraform -chdir=terraform init
 terraform -chdir=terraform fmt -check -recursive
 terraform -chdir=terraform validate
@@ -135,15 +207,20 @@ terraform -chdir=terraform plan -out=tfplan
 terraform -chdir=terraform show tfplan
 ```
 
-Review the plan carefully. It should show the expected application resources and should not show unrelated changes in your AWS account. If it is correct, apply the saved plan:
+Review the plan for expected resources and changes. Apply the saved plan only after reviewing it:
 
 ```bash
 terraform -chdir=terraform apply tfplan
 ```
 
-Terraform prompts for confirmation when applying the saved plan. The first deployment takes several minutes because EC2 instances must boot, install packages, start the app, and pass ALB health checks.
+The same AMI input is provided in GitHub Actions through a repository Actions variable:
 
-If the infrastructure is already deployed, inspect `terraform plan` first; it may show no changes. Do not apply a plan that contains unexpected replacements or deletions.
+1. Open **Settings → Secrets and variables → Actions → Variables** in the GitHub repository.
+2. Create or update the repository variable `APP_AMI_ID` with the Packer AMI ID, for example `ami-0123456789abcdef0`.
+3. The plan and apply jobs map it to Terraform's input using `TF_VAR_app_ami_id: ${{ vars.APP_AMI_ID }}`.
+4. When a new AMI is built, update this variable so future Terraform plans and applies use it.
+
+The AMI ID is configuration, not a credential, so it belongs in a repository variable rather than a secret. The plan and apply workflows both require this variable to be set.
 
 ## Test the deployment
 
@@ -153,70 +230,25 @@ Get the ALB DNS name from Terraform:
 terraform -chdir=terraform output -raw alb_dns_name
 ```
 
-Open `http://<alb-dns-name>` in a browser, substituting the output value. For example:
-
-```text
-http://lab8-alb-xxxxxxxx.us-east-1.elb.amazonaws.com
-```
-
-The ALB DNS name is an output generated for the deployment; it can change if the ALB is recreated. Allow a few minutes after applying for the instances and health checks to become ready.
-
-Check the health endpoint with `curl`:
+Open `http://<alb-dns-name>` in a browser, substituting the output value, or test the health endpoint:
 
 ```bash
 curl --fail http://<alb-dns-name>/health
 ```
 
-Refresh the home page or repeat the request to observe responses from different instances. Because the ALB chooses a healthy target for each request, a particular refresh is not guaranteed to switch instances. The page's instance ID and Availability Zone make the responding target visible.
+Refresh the home page or repeat the request to observe responses from different instances. The ALB chooses a healthy target for each request, so a single refresh is not guaranteed to switch instances. The page's instance ID and Availability Zone show which target responded. Allow a few minutes after apply for the ASG instances and ALB health checks to become ready.
 
 ## Manage EC2 instances with Systems Manager
 
-The EC2 instances are configured for AWS Systems Manager Session Manager, so you can open a shell without allowing inbound SSH. For this to work, three pieces must line up:
+The application EC2 instances use Session Manager, so you can open a shell without allowing inbound SSH. The relevant pieces are:
 
 1. The EC2 IAM role trusts the EC2 service (`ec2.amazonaws.com`).
-2. The role has `AmazonSSMManagedInstanceCore`, and the launch template attaches its instance profile to EC2.
-3. The SSM Agent runs on the instance and can reach Systems Manager over outbound HTTPS (port `443`). The public subnet's internet route and the EC2 security group's HTTPS egress provide this connectivity in this lab.
+2. The role has `AmazonSSMManagedInstanceCore`, and the launch template attaches its instance profile.
+3. The SSM Agent runs on the instance and reaches Systems Manager over outbound HTTPS (port `443`). In this lab, the public subnet route and EC2 security group's HTTPS egress provide connectivity.
 
-Amazon Linux 2023 AMIs generally include the SSM Agent. The `AmazonSSMManagedInstanceCore` policy grants the Agent its core Systems Manager permissions; it does not grant your local AWS user or role permission to start a session. [AWS managed SSM policies](https://docs.aws.amazon.com/systems-manager/latest/userguide/security-iam-awsmanpol.html) · [SSM Agent preinstalled AMIs](https://docs.aws.amazon.com/systems-manager/latest/userguide/ami-preinstalled-agent.html)
+The role on an application instance lets the SSM Agent register and communicate with Systems Manager. Your local AWS identity separately needs permission to describe managed nodes and start sessions. The local AWS CLI also needs the Session Manager plugin installed.
 
-### Verify the role and instance profile
-
-Use the AWS CLI with credentials for an identity that can read IAM configuration:
-
-```bash
-aws iam get-role \
-  --role-name lab8-ec2-ssm-role \
-  --query 'Role.AssumeRolePolicyDocument' \
-  --output json
-
-aws iam list-attached-role-policies \
-  --role-name lab8-ec2-ssm-role \
-  --query 'AttachedPolicies[].{Name:PolicyName,Arn:PolicyArn}' \
-  --output table
-
-aws iam get-instance-profile \
-  --instance-profile-name lab8-ec2-ssm-profile \
-  --query 'InstanceProfile.{Name:InstanceProfileName,Roles:Roles[].RoleName}' \
-  --output json
-```
-
-Confirm that the role trust policy names `ec2.amazonaws.com`, the attached policy list includes `AmazonSSMManagedInstanceCore`, and the instance profile contains `lab8-ec2-ssm-role`.
-
-### Verify that EC2 has the profile
-
-The ASG propagates the `Environment=lab8` tag to its instances, so you can find the running nodes and their attached profiles with:
-
-```bash
-aws ec2 describe-instances \
-  --region us-east-1 \
-  --filters "Name=tag:Environment,Values=lab8" "Name=instance-state-name,Values=running" \
-  --query 'Reservations[].Instances[].{InstanceId:InstanceId,AZ:Placement.AvailabilityZone,Profile:IamInstanceProfile.Arn}' \
-  --output table
-```
-
-Each running instance should show an instance profile ARN ending in `lab8-ec2-ssm-profile`.
-
-### Check managed-node status
+Check managed nodes:
 
 ```bash
 aws ssm describe-instance-information \
@@ -225,117 +257,96 @@ aws ssm describe-instance-information \
   --output table
 ```
 
-The project's instance IDs should appear with `Status` equal to `Online`. It can take a few minutes after launch for an instance to register. The Systems Manager API reports managed-node status and Agent information. [DescribeInstanceInformation API](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_DescribeInstanceInformation.html)
-
-If the command returns `AccessDenied`, the identity running the CLI may lack permission to call `ssm:DescribeInstanceInformation`; that is separate from the EC2 instance role. If the instance is missing or offline, check the instance profile, SSM Agent status, outbound HTTPS on port `443`, and the subnet's internet route. The Agent initiates its connection, so Session Manager does not require an inbound SSH rule. [SSM connectivity troubleshooting](https://docs.aws.amazon.com/systems-manager/latest/userguide/troubleshooting-ssm-agent.html)
-
-### Start a Session Manager session
-
-First, get an instance ID from the EC2 command above, then start a shell:
+Start a session to one of the project's running instance IDs:
 
 ```bash
-aws ssm start-session \
-  --target i-0123456789abcdef0 \
-  --region us-east-1
+aws ssm start-session --target i-0123456789abcdef0 --region us-east-1
 ```
 
-Replace the example ID with one of your running instance IDs. The AWS identity used for this command needs permission to start a session. The AWS CLI also requires the Session Manager plugin on your local computer; check it with `session-manager-plugin --version`, or use the AWS console's Systems Manager managed-node session option. [Start a session](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-sessions-start.html) · [Install the Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)
-
-Inside the session, verify that the app service is running and answers its local health check:
+Inside the session, check the generic `webapp` service and local health endpoint:
 
 ```bash
-sudo systemctl is-active kronia
+sudo systemctl is-active webapp
 curl --fail http://localhost:8080/health
 ```
 
-Expected results are `active` and a response similar to `{"status":"ok"}`. Type `exit` to end the session.
+## Destroy test infrastructure
 
-## Destroy the test infrastructure
-
-The ALB and EC2 instances can continue to incur charges while running. When you have finished testing, remove the application infrastructure:
+When you finish testing, destroy the application root resources:
 
 ```bash
 terraform -chdir=terraform destroy
 ```
 
-Review Terraform's destroy plan and confirm the prompt. This destroys resources managed by this Terraform state. The separately provisioned S3 backend bucket and its state are not part of this application configuration and remain in place.
+Review the destruction plan before confirming. This does not remove the separate S3 backend bucket, its state, or AMIs and snapshots created by Packer. The Packer prerequisite resources are managed separately with `terraform -chdir=terraform/packer-infra destroy`.
 
 ## Pull request CI and AWS authentication
 
-The workflow in `.github/workflows/ci-validation.yaml` runs for pull requests targeting `main`:
+The workflow in `.github/workflows/ci-validation.yaml` runs on pull requests targeting `main`:
 
-1. Checks out the repository without persisting the checkout token.
-2. Sets up Terraform `1.17.2` and initializes without a backend for static validation.
-3. Runs `terraform fmt -check -recursive` and `terraform validate`.
-4. Runs TFLint `0.66.0` recursively.
-5. Runs Checkov against the Terraform configuration. Checkov is currently configured with `continue-on-error: true`, so its findings are visible but do not fail the workflow.
-6. For a pull request from a branch in this same repository, assumes the `GitHubActions-TerraformPlan` IAM role using GitHub OIDC, initializes the S3 backend, generates a plan, and posts or updates the plan comment on the pull request. The plan job is skipped for fork pull requests.
+1. Checks out the source without persisting the GitHub checkout token.
+2. Sets up Terraform `1.17.2`, initializes without the backend, and runs `terraform fmt -check -recursive` and `terraform validate`.
+3. Runs TFLint `0.66.0` recursively.
+4. Runs Checkov against Terraform. It is currently advisory because `continue-on-error: true` keeps findings from failing the workflow.
+5. Sets up Python `3.14`, installs the pinned `ansible-lint==26.11.0`, and lints `packer/ansible`.
+6. For same-repository pull requests, assumes the `GitHubActions-TerraformPlan` IAM role using GitHub OIDC, initializes the S3 backend, creates a Terraform plan, and posts or updates the plan comment. The plan job is skipped for fork pull requests.
 
-OIDC avoids storing long-lived AWS access keys as GitHub secrets. The workflow can request an identity token because its plan job has `id-token: write`; AWS STS validates that token against the role's trust policy and returns temporary credentials. The IAM role's permissions determine what Terraform can do. The plan role is intended for planning and state locking, not for applying infrastructure.
+The plan job receives the AMI ID from the repository variable `APP_AMI_ID`. The plan role should have read/plan permissions and state access only, not permission to apply infrastructure.
 
-The AWS OIDC identity provider, role trust policies, and role permissions are configured in AWS outside this repository. The plan and apply workflows use separate IAM roles: the plan role is intended for planning and state locking, while the apply role can update the Terraform-managed resources and state. Each role should trust only the intended repository/ref. The plan workflow skips fork pull requests.
+OIDC avoids storing long-lived AWS keys in GitHub. The job requests a GitHub identity token; AWS STS validates it against the trust policy on the IAM role and returns temporary credentials. The IAM role's permissions determine which AWS actions the workflow can perform. The OIDC provider, role trust policies, and role permissions are configured in AWS outside this repository. Plan and apply use separate roles.
 
 ## Manual CD workflow
 
-The `.github/workflows/terraform-apply.yaml` workflow uses GitHub's `workflow_dispatch` trigger. It does not apply automatically when code is pushed or merged. To deploy, a repository user with permission to run workflows opens **Actions**, selects **Terraform Apply - Manual**, chooses the `main` branch, checks the `confirm_apply` input, and selects **Run workflow**.
+The `.github/workflows/terraform-apply.yaml` workflow uses GitHub's `workflow_dispatch` trigger. It does not apply automatically on push or merge. To deploy, open **Actions**, choose **Terraform Apply - Manual**, select the `main` branch, check the `confirm_apply` input, and select **Run workflow**.
 
-The apply job runs only when the selected ref is `main` and `confirm_apply` is `true`. It checks out the repository, sets up Terraform `1.17.2`, uses GitHub OIDC to assume `GitHubActions-TerraformApply`, initializes the S3 backend, runs `terraform plan`, runs `terraform apply -auto-approve`, and prints the ALB URL. `-auto-approve` allows Terraform to run unattended on the GitHub runner; starting the workflow and checking the confirmation input are the manual controls in this version.
+The apply job runs only on `main` when `confirm_apply` is true. It assumes `GitHubActions-TerraformApply` using OIDC, initializes the S3 backend, prints a plan, applies Terraform with `-auto-approve`, and prints the ALB URL. `-auto-approve` lets Terraform run without an interactive terminal; starting the workflow and checking the confirmation input are the manual controls in this version. The job also reads `APP_AMI_ID` from repository variables.
 
-There is no separate GitHub Environment reviewer approval step. The plan is printed in the workflow log, then `terraform apply` runs as a separate command and creates its own plan before applying. Therefore, the printed plan is informative; it is not a saved plan artifact that is guaranteed to be the exact plan applied. The workflow file must be merged to the repository's default branch before its manual **Run workflow** control is available there.
+There is no separate GitHub Environment reviewer approval step. The printed plan and subsequent apply are separate Terraform operations, so the printed plan is informative and is not guaranteed to be the exact plan applied. The workflow must be on the repository's default branch for its manual **Run workflow** control to be available there.
 
-New pull requests also use the template in `.github/pull_request_template.md`. It asks the author to summarize what changed and why, describe verification, and review the CI results, Terraform plan impact, and any Checkov findings. GitHub fills this template into the pull request description when a contributor opens a PR.
+New pull requests use `.github/pull_request_template.md`, which asks for a summary, reason, verification steps, and review of CI, Terraform impact, and Checkov findings.
 
 ## Run checks locally
 
-If pre-commit is installed, run all configured hooks from the repository root:
+Run all configured pre-commit hooks from the repository root:
 
 ```bash
 pre-commit run --all-files
 ```
 
-The hooks check trailing whitespace, end-of-file newlines, YAML syntax and style, large added files, Terraform formatting, and Terraform/TFLint issues. The CI workflow separately runs Terraform validation and Checkov.
+The hooks include whitespace and YAML checks, yamllint, Terraform formatting/TFLint checks, and Ansible lint on `packer/ansible`. The PR workflow separately runs Terraform validation, Checkov, and Ansible lint.
 
-The individual Terraform checks can also be run from the repository root:
-
-```bash
-terraform -chdir=terraform fmt -check -recursive
-terraform -chdir=terraform init -backend=false -input=false
-terraform -chdir=terraform validate
-tflint --recursive --chdir=terraform
-```
-
-For a real plan against the remote backend, use `terraform -chdir=terraform init` without `-backend=false`, and make sure the active AWS identity is authorized to read the state and describe the resources in the plan.
+Packer's HCL formatting and validation can be checked from `packer/` using the subnet and profile values from the Packer Terraform state. For commands, see [Build the AMI with Packer and Ansible](#build-the-ami-with-packer-and-ansible). The current GitHub Actions workflow does not run a Packer build; image creation is a manual process.
 
 ## Security design and current limitations
 
-Implemented security measures include:
+Implemented controls include:
 
-- Separate ALB and EC2 security groups. The app port is reachable by the EC2 instances only from the ALB security group.
-- No SSH ingress rule. The EC2 role and instance profile support Systems Manager access instead of requiring inbound SSH.
+- Separate ALB and EC2 security groups. EC2 accepts application traffic only from the ALB security group.
+- No SSH ingress rule. SSM provides instance access without an open SSH port.
 - IMDSv2 is required by the launch template.
-- The app runs under a dedicated non-root `kronia` system account.
-- GitHub Actions authenticates to AWS with OIDC and temporary role credentials rather than stored AWS access keys.
-- The PR plan role is separate from the EC2 SSM role and from any future apply role.
+- Ansible runs the app as a dedicated non-root `webapp` account and group.
+- GitHub Actions uses OIDC and temporary AWS credentials rather than stored access keys.
+- Separate plan, apply, Packer builder, and application-instance roles/profiles.
+- Checkov and Ansible lint are part of PR validation; Checkov is currently non-blocking.
 
 Current limitations to consider for a production design:
 
-- The ALB accepts plain HTTP on port `80`; HTTPS, a certificate, and a domain name are not configured.
-- Both the ALB and EC2 instances use public subnets. EC2 instances have public IPs to allow outbound internet access without a NAT Gateway. Their security group restricts inbound app traffic to the ALB, but moving instances to private subnets and adding controlled egress would reduce their direct internet exposure.
-- The security group allows outbound HTTP/HTTPS to `0.0.0.0/0` to support package installation. Egress could be more tightly controlled in a hardened design.
-- Checkov is non-blocking in CI. Review its findings and decide which controls should become required checks.
-- There is no separate GitHub Environment reviewer approval step, Ansible configuration, WAF, database, or application secret-management component in the current version.
-- The AMI lookup selects the most recent matching Amazon Linux 2023 image. Re-running a plan later may select a newer AMI.
+- The ALB uses plain HTTP on port `80`; HTTPS, an ACM certificate, and a domain name are not configured.
+- The ALB and application EC2 instances use public subnets. Instances receive public IPs to allow outbound internet access without a NAT Gateway. Inbound app traffic is security-group restricted to the ALB, but private subnets and controlled egress would reduce direct internet exposure.
+- EC2 egress allows HTTP/HTTPS to `0.0.0.0/0` for package downloads.
+- The Packer image build is manual and its AMI ID must be updated in GitHub repository variables after each new build.
+- There is no application database, WAF, application secret-management component, or GitHub Environment reviewer approval gate.
 
 ## Cost notes
 
-This is a cost-conscious lab but it is not free while running. Potential charges include EC2 instance runtime, EBS root volumes, the ALB and its processed traffic, public IPv4 addresses, and internet data transfer. The ASG is configured for two desired instances and may launch up to three. Charges depend on region, runtime, traffic, and account eligibility for any AWS credits or free tier.
+This lab is not free while running. Potential charges include EC2 instance runtime, EBS root volumes, the ALB, public IPv4 addresses, and internet data transfer. The ASG has desired capacity `2` and can launch up to three instances. The Packer AMI and its EBS snapshots can also incur storage charges after the builder is terminated. Costs vary by region, runtime, traffic, and account eligibility for credits or free tier.
 
-Use `terraform destroy` after the test and check the AWS Billing console for remaining resources or charges. The S3 backend bucket is intentionally retained for Terraform state and may have small storage/request charges.
+Use the two Terraform destroy commands when finished, and check the AWS Billing console for remaining resources. Keep the application S3 backend and state if you plan to reuse the project. Deregister unused AMIs and delete their snapshots when they are no longer needed.
 
 ## Next steps
 
-Possible extensions for the assessment include:
-
-- Add an HTTPS listener with an ACM certificate and a DNS name.
-- Consider adding a GitHub Environment approval gate if deployments later need a second reviewer, and make the apply workflow apply a saved plan artifact if the exact reviewed plan must be applied.
-- Add Ansible playbooks or another configuration-management step if the exercise requires separating infrastructure provisioning from application configuration.
+- Automate Packer validation/building and publishing the new AMI ID through a separate GitHub Actions workflow.
+- Add HTTPS with ACM and a DNS name.
+- Consider moving EC2 instances to private subnets with an intentional egress design.
+- Add a GitHub Environment approval gate and apply a reviewed saved-plan artifact if the deployment needs a separate approval step.
+- Decide which Checkov findings should become blocking CI checks.
