@@ -55,7 +55,7 @@ flowchart TB
     SRC[Amazon Linux 2023 base AMI] -->|Packer builder| BUILDER[Temporary EC2 builder]
     PLAY[Ansible webapp role] -->|installs app and service| BUILDER
     BUILDER -->|creates reusable image| AMI[Custom application AMI]
-    AMI -->|app_ami_id| LT[Terraform launch template]
+    AMI -->|newest matching AMI lookup| LT[Terraform launch template]
     LT --> ASG
 
     GH[GitHub Actions] -->|OIDC for PR plan| PLANROLE[Terraform plan role]
@@ -88,7 +88,6 @@ The main deployment uses two public subnets in separate Availability Zones. The 
 └── terraform/
     ├── main.tf                  # Main application root module
     ├── provider.tf              # AWS provider and application S3 backend
-    ├── variables.tf             # Required custom AMI ID input
     ├── outputs.tf               # ALB DNS output
     ├── packer-infra/            # Separate Terraform root/state for Packer prerequisites
     └── modules/
@@ -112,11 +111,13 @@ The main Terraform root provisions these resources in `us-east-1`:
 | EC2 security group | Accept port `8080` only from the ALB security group. Allows outbound HTTP/HTTPS; has no inbound SSH rule. |
 | Application Load Balancer | Public HTTP entry point that forwards requests to healthy targets. |
 | Target group | Registers ASG instances on HTTP port `8080` and checks `GET /health`. |
-| Launch template | Starts the custom AMI specified by `app_ami_id`, uses `t3.micro` by default, requires IMDSv2, and attaches the EC2 SSM instance profile. |
+| Launch template | Starts the newest available AMI in this account matching `lab8-al2023-webapp-*`, uses `t3.micro` by default, requires IMDSv2, and attaches the EC2 SSM instance profile. |
 | Auto Scaling Group | Maintains configured EC2 capacity across the two public subnets and registers instances with the target group. |
 | EC2 IAM role and instance profile | Gives the application instances `AmazonSSMManagedInstanceCore` permissions through an instance profile. |
 
 The root configuration exports `alb_dns_name`. The S3 state bucket must exist before either Terraform root can initialize. The application and Packer infrastructure have separate backend keys, and both use S3 lock files (`use_lockfile = true`).
+
+The compute module uses the `aws_ami` data source to query for the newest available x86_64 AMI owned by this account whose name matches `lab8-al2023-webapp-*`. Packer gives each image a timestamped name, allowing Terraform to find a newly built image without a manually maintained AMI ID variable.
 
 ## Application and image
 
@@ -196,10 +197,9 @@ The AMI remains available after those resources are destroyed. Its EBS snapshots
 
 ## Deploy the application infrastructure
 
-The application root requires the custom AMI ID as `app_ami_id`. Export the ID returned by Packer before planning or applying locally:
+After building a Packer AMI, run Terraform from the repository root. The compute module automatically looks up the latest available matching AMI during the plan:
 
 ```bash
-export TF_VAR_app_ami_id=ami-0123456789abcdef0
 terraform -chdir=terraform init
 terraform -chdir=terraform fmt -check -recursive
 terraform -chdir=terraform validate
@@ -213,14 +213,9 @@ Review the plan for expected resources and changes. Apply the saved plan only af
 terraform -chdir=terraform apply tfplan
 ```
 
-The same AMI input is provided in GitHub Actions through a repository Actions variable:
+The GitHub plan and apply jobs use the same lookup. Their AWS IAM roles need `ec2:DescribeImages` permission so Terraform can query the account's AMIs. No `APP_AMI_ID` repository variable is required.
 
-1. Open **Settings → Secrets and variables → Actions → Variables** in the GitHub repository.
-2. Create or update the repository variable `APP_AMI_ID` with the Packer AMI ID, for example `ami-0123456789abcdef0`.
-3. The plan and apply jobs map it to Terraform's input using `TF_VAR_app_ami_id: ${{ vars.APP_AMI_ID }}`.
-4. When a new AMI is built, update this variable so future Terraform plans and applies use it.
-
-The AMI ID is configuration, not a credential, so it belongs in a repository variable rather than a secret. The plan and apply workflows both require this variable to be set.
+Building a new matching AMI does not immediately change running instances. The next Terraform plan detects the changed AMI ID and proposes a new launch template version. Applying that change uses the ASG's rolling instance refresh to replace instances gradually, using ALB health checks as the readiness signal. Review the plan before applying: selecting the latest image can replace the ASG instances.
 
 ## Test the deployment
 
@@ -291,7 +286,7 @@ The workflow in `.github/workflows/ci-validation.yaml` runs on pull requests tar
 5. Sets up Python `3.14`, installs the pinned `ansible-lint==26.11.0`, and lints `packer/ansible`.
 6. For same-repository pull requests, assumes the `GitHubActions-TerraformPlan` IAM role using GitHub OIDC, initializes the S3 backend, creates a Terraform plan, and posts or updates the plan comment. The plan job is skipped for fork pull requests.
 
-The plan job receives the AMI ID from the repository variable `APP_AMI_ID`. The plan role should have read/plan permissions and state access only, not permission to apply infrastructure.
+The plan job discovers the latest matching AMI through the compute module's `aws_ami` data source. The plan role needs `ec2:DescribeImages`, along with permissions to inspect Terraform-managed resources and access state, but it should not have permission to apply infrastructure.
 
 OIDC avoids storing long-lived AWS keys in GitHub. The job requests a GitHub identity token; AWS STS validates it against the trust policy on the IAM role and returns temporary credentials. The IAM role's permissions determine which AWS actions the workflow can perform. The OIDC provider, role trust policies, and role permissions are configured in AWS outside this repository. Plan and apply use separate roles.
 
@@ -299,7 +294,7 @@ OIDC avoids storing long-lived AWS keys in GitHub. The job requests a GitHub ide
 
 The `.github/workflows/terraform-apply.yaml` workflow uses GitHub's `workflow_dispatch` trigger. It does not apply automatically on push or merge. To deploy, open **Actions**, choose **Terraform Apply - Manual**, select the `main` branch, check the `confirm_apply` input, and select **Run workflow**.
 
-The apply job runs only on `main` when `confirm_apply` is true. It assumes `GitHubActions-TerraformApply` using OIDC, initializes the S3 backend, prints a plan, applies Terraform with `-auto-approve`, and prints the ALB URL. `-auto-approve` lets Terraform run without an interactive terminal; starting the workflow and checking the confirmation input are the manual controls in this version. The job also reads `APP_AMI_ID` from repository variables.
+The apply job runs only on `main` when `confirm_apply` is true. It assumes `GitHubActions-TerraformApply` using OIDC, initializes the S3 backend, prints a plan, applies Terraform with `-auto-approve`, and prints the ALB URL. `-auto-approve` lets Terraform run without an interactive terminal; starting the workflow and checking the confirmation input are the manual controls in this version. The apply role also needs `ec2:DescribeImages` for the AMI lookup.
 
 There is no separate GitHub Environment reviewer approval step. The printed plan and subsequent apply are separate Terraform operations, so the printed plan is informative and is not guaranteed to be the exact plan applied. The workflow must be on the repository's default branch for its manual **Run workflow** control to be available there.
 
@@ -334,7 +329,7 @@ Current limitations to consider for a production design:
 - The ALB uses plain HTTP on port `80`; HTTPS, an ACM certificate, and a domain name are not configured.
 - The ALB and application EC2 instances use public subnets. Instances receive public IPs to allow outbound internet access without a NAT Gateway. Inbound app traffic is security-group restricted to the ALB, but private subnets and controlled egress would reduce direct internet exposure.
 - EC2 egress allows HTTP/HTTPS to `0.0.0.0/0` for package downloads.
-- The Packer image build is manual and its AMI ID must be updated in GitHub repository variables after each new build.
+- The Packer image build is manual. Terraform selects the newest matching image at plan/apply time, so a new AMI is not deployed until Terraform is applied.
 - There is no application database, WAF, application secret-management component, or GitHub Environment reviewer approval gate.
 
 ## Cost notes
@@ -345,7 +340,7 @@ Use the two Terraform destroy commands when finished, and check the AWS Billing 
 
 ## Next steps
 
-- Automate Packer validation/building and publishing the new AMI ID through a separate GitHub Actions workflow.
+- Automate Packer validation/building, image testing, and AMI promotion through a separate GitHub Actions workflow.
 - Add HTTPS with ACM and a DNS name.
 - Consider moving EC2 instances to private subnets with an intentional egress design.
 - Add a GitHub Environment approval gate and apply a reviewed saved-plan artifact if the deployment needs a separate approval step.

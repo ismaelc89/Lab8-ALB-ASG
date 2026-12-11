@@ -22,8 +22,6 @@ jobs:
         # Apply only from main and only after the user checks the explicit confirmation input.
         if: github.ref == 'refs/heads/main' && inputs.confirm_apply
         runs-on: ubuntu-latest
-        env:
-            TF_VAR_app_ami_id: ${{ vars.APP_AMI_ID }}
 
         permissions:
             # The job needs source read access and permission to request a GitHub OIDC token.

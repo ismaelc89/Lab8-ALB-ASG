@@ -1,7 +1,28 @@
-# The launch template defines the AMI, size, networking, role, and startup script for each instance.
+# Fetch the most recent matching AMI owned by this account.
+data "aws_ami" "webapp" {
+  most_recent = true
+  owners      = ["self"]
+
+  filter {
+    name   = "name"
+    values = ["lab8-al2023-webapp-*"]
+  }
+
+  filter {
+    name   = "state"
+    values = ["available"]
+  }
+
+  filter {
+    name   = "architecture"
+    values = ["x86_64"]
+  }
+}
+
+# The launch template defines the AMI, size, networking and role
 resource "aws_launch_template" "python_server" {
   name_prefix   = "${var.environment}-python-server-"
-  image_id      = var.ami_id
+  image_id      = data.aws_ami.webapp.id
   instance_type = var.instance_type
 
   iam_instance_profile {
