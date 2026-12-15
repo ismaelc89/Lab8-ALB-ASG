@@ -16,7 +16,7 @@ resource "aws_vpc" "main" {
 resource "aws_subnet" "public_a" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = var.subnet_cidr_a
-  availability_zone       = data.aws_ec2_instance_type_offerings.t3_micro.locations[0]
+  availability_zone       = local.t3_micro_azs[0]
   map_public_ip_on_launch = true
   tags = {
     Name        = "${var.environment}-public-subnet-a"
@@ -29,7 +29,7 @@ resource "aws_subnet" "public_a" {
 resource "aws_subnet" "public_b" {
   vpc_id                  = aws_vpc.main.id
   cidr_block              = var.subnet_cidr_b
-  availability_zone       = data.aws_ec2_instance_type_offerings.t3_micro.locations[1]
+  availability_zone       = local.t3_micro_azs[1]
   map_public_ip_on_launch = true
   tags = {
     Name        = "${var.environment}-public-subnet-b"
@@ -82,4 +82,8 @@ data "aws_ec2_instance_type_offerings" "t3_micro" {
     values = ["t3.micro"]
   }
   location_type = "availability-zone"
+}
+
+locals {
+  t3_micro_azs = sort(data.aws_ec2_instance_type_offerings.t3_micro.locations)
 }
