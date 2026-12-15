@@ -111,18 +111,42 @@ jobs:
           role-to-assume: arn:aws:iam::518808041266:role/GitHubActions-TerraformPlan
           aws-region: us-east-1
 
+      - name: Check for a matching application AMI
+        id: ami_lookup
+        run: |
+          ami_id="$(aws ec2 describe-images \
+            --region us-east-1 \
+            --owners self \
+            --filters \
+              "Name=name,Values=lab8-al2023-webapp-*" \
+              "Name=state,Values=available" \
+              "Name=architecture,Values=x86_64" \
+            --query 'Images | sort_by(@, &CreationDate)[-1].ImageId' \
+            --output text)"
+
+          if [[ "$ami_id" == "None" || -z "$ami_id" ]]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            echo "No matching AMI found; Terraform plan will be skipped."
+          else
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Found AMI: $ami_id"
+          fi
+
       # Configure the S3 backend so the plan uses the shared current state and lock file.
       - name: Terraform Init
+        if: steps.ami_lookup.outputs.found == 'true'
         working-directory: ./terraform
         run: terraform init
 
       # Save the plan once so the rendered PR comment represents the plan Terraform created.
       - name: Terraform Plan
+        if: steps.ami_lookup.outputs.found == 'true'
         working-directory: ./terraform
         run: terraform plan -out=tfplan.binary -input=false -no-color
 
       # Convert the binary plan to readable text for the pull request comment.
       - name: Render Terraform Plan
+        if: steps.ami_lookup.outputs.found == 'true'
         working-directory: ./terraform
         run: terraform show -no-color tfplan.binary > "$GITHUB_WORKSPACE/terraform-plan.txt"
 
@@ -131,36 +155,45 @@ jobs:
         uses: actions/github-script@v9.0.0
         env:
           PLAN_FILE: ${{ github.workspace }}/terraform-plan.txt
+          AMI_FOUND: ${{ steps.ami_lookup.outputs.found }}
         with:
           script: |
             const fs = require("fs");
             const marker = "<!-- terraform-plan -->";
-            let plan = fs.readFileSync(process.env.PLAN_FILE, "utf8");
+            let body;
 
-            // Escape HTML so plan text is displayed literally in the comment.
-            plan = plan
-              .replace(/&/g, "&amp;")
-              .replace(/</g, "&lt;")
-              .replace(/>/g, "&gt;");
+            if (process.env.AMI_FOUND === "true") {
+              let plan = fs.readFileSync(process.env.PLAN_FILE, "utf8");
 
-            // Keep the comment under GitHub's size limit.
-            const maxLength = 50000;
-            const truncated = plan.length > maxLength;
-            if (truncated) {
-              plan = plan.slice(0, maxLength);
+              plan = plan
+                .replace(/&/g, "&amp;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+
+              const maxLength = 50000;
+              const truncated = plan.length > maxLength;
+              if (truncated) {
+                plan = plan.slice(0, maxLength);
+              }
+
+              body = [
+                marker,
+                "<details>",
+                "<summary>Terraform plan</summary>",
+                "",
+                "<pre>",
+                plan,
+                truncated ? "\n\n[Plan output truncated]" : "",
+                "</pre>",
+                "</details>"
+              ].join("\n");
+            } else {
+              body = [
+                marker,
+                "Terraform plan skipped: no available AMI matched `lab8-al2023-webapp-*` in `us-east-1`.",
+                "Build an AMI with Packer to enable the plan."
+              ].join("\n");
             }
-
-            const body = [
-              marker,
-              "<details>",
-              "<summary>Terraform plan</summary>",
-              "",
-              "<pre>",
-              plan,
-              truncated ? "\n\n[Plan output truncated]" : "",
-              "</pre>",
-              "</details>"
-            ].join("\n");
 
             const { owner, repo } = context.repo;
             const issue_number = context.issue.number;
