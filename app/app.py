@@ -4,6 +4,7 @@ from fastapi.responses import HTMLResponse
 from html import escape
 
 app = FastAPI(title="Python Demo App")
+APP_VERSION = "1"
 
 
 def _metadata(path: str) -> str:
@@ -59,6 +60,7 @@ def index():
     <tr><td>Private IP</td><td>{private_ip}</td></tr>
     <tr><td>Availability Zone</td><td>{az}</td></tr>
     <tr><td>Port</td><td>8080</td></tr>
+    <tr><td>App version</td><td>{APP_VERSION}</td></tr>
   </table>
 
   <p class="note">

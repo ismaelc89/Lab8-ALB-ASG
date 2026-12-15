@@ -3,6 +3,5 @@ module "networking" {
 }
 
 module "iam" {
-  source      = "../modules/iam"
-  environment = "lab8-packer"
+  source = "../modules/iam"
 }
