@@ -23,6 +23,10 @@ jobs:
         if: github.ref == 'refs/heads/main' && inputs.confirm_apply
         runs-on: ubuntu-latest
 
+        # Email env variable
+        env:
+            TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL}}
+
         permissions:
             # The job needs source read access and permission to request a GitHub OIDC token.
             contents: read

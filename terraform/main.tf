@@ -31,3 +31,10 @@ module "alb" {
   subnet_ids = module.networking.public_subnet_ids
   vpc_id     = module.networking.vpc_id
 }
+
+module "monitoring" {
+  source                  = "./modules/monitoring"
+  target_group_arn_suffix = module.alb.target_group_arn_suffix
+  alb_arn_suffix          = module.alb.alb_arn_suffix
+  alert_email             = var.alert_email
+}
